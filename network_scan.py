@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -54,6 +55,24 @@ def save(path, state):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+def prune_queue(path, state):
+    """Discard the oldest complete UTC day until space recovers or the queue is empty."""
+    while state.get("pending"):
+        usage = shutil.disk_usage(path.parent)
+        if usage.free * 10 > usage.total:
+            return
+        oldest = min(event["time"][:10] for event in state["pending"])
+        remaining = [event for event in state["pending"] if event["time"][:10] != oldest]
+        removed = len(state["pending"]) - len(remaining)
+        updated = {**state, "pending": remaining}
+        save(path, updated)
+        state["pending"] = remaining
+        print(f"Low disk space: discarded {removed} queued event(s) from {oldest} UTC", file=sys.stderr)
+    usage = shutil.disk_usage(path.parent)
+    if usage.free * 10 <= usage.total:
+        print("Low disk space: no older queued events remain to remove", file=sys.stderr)
 
 
 def check(target):
@@ -122,6 +141,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
         state_path = STATE_DIR / "state.json"
         state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {"pending": []}
+        prune_queue(state_path, state)
         online = check(settings["Target"])
         now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
         if transition(state, online, settings["Target"], now):

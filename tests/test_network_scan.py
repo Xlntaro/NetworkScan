@@ -3,11 +3,49 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 import network_scan as n
 
 
 class NetworkScanTests(unittest.TestCase):
+    def test_low_space_removes_whole_oldest_day_until_above_threshold(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.json'
+            state = {'status': 'OFFLINE', 'pending': [
+                {'id': 'a', 'time': '2026-01-01T01:00:00+00:00'},
+                {'id': 'b', 'time': '2026-01-01T22:00:00+00:00'},
+                {'id': 'c', 'time': '2026-01-02T01:00:00+00:00'},
+            ]}
+            n.save(path, state)
+            with patch.object(n.shutil, 'disk_usage', side_effect=[
+                SimpleNamespace(total=100, free=10), SimpleNamespace(total=100, free=11)
+            ]):
+                n.prune_queue(path, state)
+            self.assertEqual([event['id'] for event in state['pending']], ['c'])
+            self.assertEqual(json.loads(path.read_text()), state)
+            self.assertEqual(state['status'], 'OFFLINE')
+
+    def test_low_space_can_empty_queue_and_new_event_is_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.json'
+            state = {'status': 'OFFLINE', 'pending': [{'id': 'a', 'time': '2026-01-01T01:00:00+00:00'}]}
+            n.save(path, state)
+            with patch.object(n.shutil, 'disk_usage', return_value=SimpleNamespace(total=100, free=5)):
+                n.prune_queue(path, state)
+            self.assertEqual(state['pending'], [])
+            n.transition(state, True, '1.1.1.1', '2026-01-02T00:00:00+00:00')
+            n.save(path, state)
+            self.assertEqual(json.loads(path.read_text())['pending'][0]['status'], 'RECOVERED')
+
+    def test_failed_pruning_preserves_queue(self):
+        state = {'pending': [{'id': 'a', 'time': '2026-01-01T00:00:00+00:00'}]}
+        with patch.object(n.shutil, 'disk_usage', return_value=SimpleNamespace(total=100, free=5)), \
+             patch.object(n, 'save', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                n.prune_queue(Path('/tmp/state.json'), state)
+        self.assertEqual(len(state['pending']), 1)
+
     @patch.object(n.subprocess, "run")
     def test_unreachable_network_is_offline_but_other_errors_are_reported(self, run):
         run.return_value = subprocess.CompletedProcess([], 2, stderr="ping: connect: Network is unreachable\n")
