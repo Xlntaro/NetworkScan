@@ -1,0 +1,27 @@
+name: CI
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Check Bash launcher
+        run: bash -n NetworkScan.sh
+      - name: Test network monitor
+        run: python3 -m unittest discover -s tests -v
+      - name: Test Apps Script handler
+        run: node --test --test-isolation=none tests/code.test.js

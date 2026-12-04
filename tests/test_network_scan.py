@@ -54,29 +54,80 @@ class NetworkScanTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "invalid option"):
             n.check("1.1.1.1")
 
-    def test_transitions_and_recovery(self):
+    def test_every_check_is_logged_and_first_online_after_outage_is_recovered(self):
         state = {"pending": []}
-        self.assertTrue(n.transition(state, True, "1.1.1.1", "t1"))
-        self.assertFalse(n.transition(state, True, "1.1.1.1", "t2"))
-        self.assertTrue(n.transition(state, False, "1.1.1.1", "t3"))
-        self.assertTrue(n.transition(state, True, "1.1.1.1", "t4"))
-        self.assertEqual([e["status"] for e in state["pending"]], ["ONLINE", "OFFLINE", "RECOVERED"])
-        self.assertEqual(len({e["id"] for e in state["pending"]}), 3)
+        for index, online in enumerate((True, True, False, False, True, True)):
+            n.transition(state, online, "1.1.1.1", f"t{index}")
+        self.assertEqual([e["status"] for e in state["pending"]],
+                         ["ONLINE", "ONLINE", "OFFLINE", "OFFLINE", "RECOVERED", "ONLINE"])
+        self.assertEqual(len({e["id"] for e in state["pending"]}), 6)
 
     def test_failed_delivery_keeps_event_for_next_run(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             settings = {"Target": "example.org"}
             with patch.object(n, "STATE_DIR", directory), patch.object(n, "config", return_value=settings), \
-                 patch.object(n, "check", return_value=True), patch.object(n, "send", side_effect=OSError("offline")):
-                self.assertEqual(n.main(), 1)
-            state = json.loads((directory / "state.json").read_text())
-            event_id = state["pending"][0]["id"]
-            with patch.object(n, "STATE_DIR", directory), patch.object(n, "config", return_value=settings), \
-                 patch.object(n, "check", return_value=True), patch.object(n, "send") as send:
-                self.assertEqual(n.main(), 0)
-            self.assertEqual(send.call_args.args[1]["id"], event_id)
+                 patch.object(n, "check", return_value=True), patch.object(n, "clock_synced", return_value=True):
+                with patch.object(n, "send", side_effect=OSError("response timed out")) as failed_send:
+                    self.assertEqual(n.main(), 1)
+                attempted_ids = [e["id"] for e in failed_send.call_args.args[1]]
+                state = json.loads((directory / "state.json").read_text())
+                self.assertEqual([e["id"] for e in state["pending"]], attempted_ids)
+                with patch.object(n, "send") as send:
+                    self.assertEqual(n.main(), 0)
+                batch = send.call_args.args[1]
+            self.assertEqual([e["id"] for e in batch[:-1]], attempted_ids)
+            self.assertEqual([e["status"] for e in batch], ["POWER_ON", "ONLINE", "ONLINE"])
             self.assertEqual(json.loads((directory / "state.json").read_text())["pending"], [])
+
+    def test_reboot_before_sync_leaves_old_times_unknown_and_recovers_current_boot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            boot_id = directory / "boot_id"
+            boot_id.write_text("old-boot")
+            settings = {"Target": "example.org"}
+            with patch.object(n, "STATE_DIR", directory), patch.object(n, "BOOT_ID_PATH", boot_id), \
+                 patch.object(n, "config", return_value=settings), patch.object(n, "send") as send, \
+                 patch.object(n, "check") as check, patch.object(n, "clock_synced") as synced, \
+                 patch.object(n.time, "clock_gettime") as uptime:
+                check.return_value, synced.return_value, uptime.return_value = False, False, 90
+                self.assertEqual(n.main(), 0)
+                send.assert_not_called()
+
+                boot_id.write_text("new-boot")
+                uptime.return_value = 30
+                self.assertEqual(n.main(), 0)
+                first_batch = [n.wire_event(event) for event in send.call_args.args[1]]
+                self.assertEqual([event["status"] for event in first_batch], ["POWER_ON", "OFFLINE", "POWER_OFF"])
+                self.assertEqual([event["time"] for event in first_batch], ["", "", ""])
+                self.assertIn("uptime=90s", first_batch[-1]["message"])
+
+                check.return_value, synced.return_value, uptime.return_value = True, True, 300
+                self.assertEqual(n.main(), 0)
+                batch = [n.wire_event(event) for event in send.call_args.args[1]]
+                self.assertEqual([event["status"] for event in batch], ["POWER_ON", "OFFLINE", "RECOVERED"])
+                boot_time, offline_time, recovered_time = [n.dt.datetime.fromisoformat(event["time"]) for event in batch]
+                self.assertEqual((offline_time - boot_time).total_seconds(), 30)
+                self.assertEqual((recovered_time - boot_time).total_seconds(), 300)
+
+    def test_acknowledgement_keeps_new_check_recorded_during_delivery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+
+            def record_during_send(settings, events):
+                with (directory / "lock").open("a") as lock:
+                    n.fcntl.flock(lock, n.fcntl.LOCK_EX | n.fcntl.LOCK_NB)
+                self.assertEqual(n.main(), 0)
+
+            with patch.object(n, "STATE_DIR", directory), \
+                 patch.object(n, "config", return_value={"Target": "example.org"}), \
+                 patch.object(n, "check", return_value=True), patch.object(n, "clock_synced", return_value=True), \
+                 patch.object(n, "send", side_effect=record_during_send) as send:
+                self.assertEqual(n.main(), 0)
+                send.assert_called_once()
+            pending = json.loads((directory / "state.json").read_text())["pending"]
+            self.assertEqual([event["status"] for event in pending], ["ONLINE"])
+            self.assertNotIn(pending[0]["id"], [event["id"] for event in send.call_args.args[1]])
 
     def test_config_does_not_execute_shell(self):
         with tempfile.TemporaryDirectory() as directory:
